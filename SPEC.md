@@ -138,3 +138,11 @@ sbt-revolver assigns per-process colors. sbt 2.x's `bgRun` already routes output
 **Answer:**
 
 no special log tagging
+
+### 13. A fork that stops or exits during a watch (issue #37)
+
+A `~runReload` fork can stop without any output while the watch keeps monitoring. Should the plugin log it, restart the fork, or end the watch?
+
+**Answer:**
+
+Log every stop with its reason and every self-exit with its exit code, and restart a fork that exits by itself during a watch, with a log line and a guard against crash loops. If another client's command runs this watch's `watchOnTermination`, stop the fork only when the watch itself ends.

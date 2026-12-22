@@ -2,7 +2,7 @@ package com.jamesward.sbtreload
 
 import sbt.*
 import sbt.Keys.*
-import sbt.nio.Keys.{ fileInputs, watchOnTermination }
+import sbt.nio.Keys.{ fileInputs, watchBeforeCommand, watchOnTermination }
 import sbt.nio.file.Glob
 import sbt.plugins.JvmPlugin
 import sbt.util.{ Level, Logger }
@@ -11,6 +11,8 @@ import java.io.{ BufferedWriter, FileOutputStream, OutputStreamWriter, Writer }
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import scala.util.control.NonFatal
+
+import ForkLifecycle.StopReason
 
 object ReloadPlugin extends AutoPlugin:
   override def requires = JvmPlugin
@@ -64,11 +66,23 @@ object ReloadPlugin extends AutoPlugin:
   // still isolates the right project/config's fork.
   private val pausedScopes = ConcurrentHashMap.newKeySet[String]()
 
+  // Scopes (project + config, see `scopeId`) with a running `~runReload` watch: added before
+  // each watch iteration (`runReload / watchBeforeCommand`), removed when the watch ends
+  // (`watchOnTermination`). A fork that exits by itself is restarted only while its scope
+  // is here.
+  private val watchingScopes = ConcurrentHashMap.newKeySet[String]()
+
+  // Why the plugin is stopping a fork, keyed by the job's `spawningTask`. The stopping side
+  // records it just before `BackgroundJobService.stop`; the job takes it when it logs the stop.
+  private val stopReasons = ConcurrentHashMap[ScopedKey[?], StopReason]()
+
   override lazy val globalSettings: Seq[Setting[?]] = Seq(
     runReloadArgs := Nil,
     onUnload := { s =>
       // On unload, stop every runReload job across all projects.
       stopAllReloadJobs(Project.extract(s).get(bgJobService))
+      watchingScopes.clear()
+      stopReasons.clear()
       lastInputs.clear()
       outputStates.clear()
       outputEpochs.clear()
@@ -102,6 +116,15 @@ object ReloadPlugin extends AutoPlugin:
       val outDir = (LocalRootProject / baseDirectory).value / "target"
       Seq(Glob(outDir, s"**/reload/${configuration.value.name}-output.log"))
     },
+    runReload / watchBeforeCommand := {
+      val previous = (runReload / watchBeforeCommand).value
+      // resolvedScoped is the watchBeforeCommand key, but its project+config are runReload's.
+      val id = scopeId(Keys.resolvedScoped.value.scope)
+      () =>
+        previous()
+        watchingScopes.add(id)
+        ()
+    },
     runReload / watchOnTermination := {
       // NOTE: `Keys.resolvedScoped` ignores any scope prefix and always resolves to
       // the *enclosing* setting's key — so `(runReload / Keys.resolvedScoped).value`
@@ -115,7 +138,9 @@ object ReloadPlugin extends AutoPlugin:
       val outKey = reloadOutputFile(target.value, configuration.value.name).getAbsolutePath
       (action, cmd, count, state) =>
         val service = Project.extract(state).get(bgJobService)
-        stopReloadJobsForScope(service, termScope)
+        // Before stopping: a fork that exits while the watch ends must not be restarted.
+        watchingScopes.remove(scopeId(termScope))
+        stopReloadJobsForScope(service, termScope, StopReason.WatchEnded(action.toString))
         clearReloadStateForScope(termScope)
         outputStates.remove(outKey)
         outputEpochs.remove(outKey)
@@ -169,7 +194,7 @@ object ReloadPlugin extends AutoPlugin:
       log.debug(s"runReload: inputs unchanged for ${Def.showFullKey.show(rs)}; keeping running fork")
     else
       if forceRestart then log.info(s"runReload: forced restart for ${Def.showFullKey.show(rs)}")
-      stopReloadJobsFor(service, rs, log)
+      stopReloadJobsFor(service, rs, if forceRestart then StopReason.ForcedRestart else StopReason.InputsChanged)
 
       val mainClass = mainClassOpt.getOrElse(
         sys.error("runReload: no main class detected. Set run/mainClass.")
@@ -195,25 +220,33 @@ object ReloadPlugin extends AutoPlugin:
 
       service.runInBackground(rs, st) {
         (logger, workingDir) =>
+          // Only a stop of *this* job may supply its reason.
+          stopReasons.remove(rs)
           val cp =
             if copyCp then service.copyClasspath(products, classpath, workingDir, converter)
             else classpath
           given xsbti.FileConverter = converter
           // Tee the fork's logged output (stdout at info, stderr at error) to a
           // per-config capture file so another client can read it via reloadOutput.
-          // Truncate on each (re)start so the file reflects the current fork.
+          // Truncate on each runReload start so the file reflects the current job; a
+          // restart after a self-exit appends, so the exit and the restart stay readable.
           Option(outFile.getParentFile).foreach(_.mkdirs())
           val sink =
-            new BufferedWriter(
-              new OutputStreamWriter(new FileOutputStream(outFile, false), StandardCharsets.UTF_8)
-            )
+            BufferedWriter(OutputStreamWriter(FileOutputStream(outFile, false), StandardCharsets.UTF_8))
           // The line above just truncated the capture file. Bump the epoch now, before
           // any output is written, so a concurrent `reloadOutput` poll detects the
           // restart and reads the new fork's output from the beginning.
           outputEpochs.merge(outFile.getAbsolutePath, 1L, (a, b) => a + b)
-          val teeLogger = new TeeLogger(logger, sink)
-          val r = new ForkRun(forkOpts)
-          try r.run(mainClass, cp.files, appArgs, teeLogger).get
+          val teeLogger = TeeLogger(logger, sink)
+          val forkRun = ForkRun(forkOpts)
+          try
+            ForkSupervisor.supervise(
+              mainClass,
+              start = () => RunningFork(forkRun.fork(mainClass, cp.files, appArgs, teeLogger)),
+              watching = () => watchingScopes.contains(scopeId(rs.scope)),
+              stopReason = () => Option(stopReasons.remove(rs)),
+              log = teeLogger,
+            )
           finally
             try sink.close()
             catch case NonFatal(_) => ()
@@ -415,14 +448,16 @@ object ReloadPlugin extends AutoPlugin:
   private def stopReloadJobsFor(
       service: BackgroundJobService,
       key: ScopedKey[?],
-      log: Logger,
+      reason: StopReason,
   ): Unit =
-    service.jobs.filter(_.spawningTask == key).foreach { h =>
-      log.info(s"runReload: stopping job ${h.id}")
-      service.stop(h)
-      service.waitForTry(h)
-      ()
-    }
+    service.jobs.filter(_.spawningTask == key).foreach(stopJob(service, _, reason))
+
+  /** Stop one job, recording why so the job's stop line says so; waits for the fork to exit. */
+  private def stopJob(service: BackgroundJobService, h: JobHandle, reason: StopReason): Unit =
+    stopReasons.put(h.spawningTask, reason)
+    service.stop(h)
+    service.waitForTry(h)
+    ()
 
   /**
    * Stop runReload jobs spawned by the given scope's runReload, matching on project,
@@ -434,18 +469,14 @@ object ReloadPlugin extends AutoPlugin:
    * matches. Comparing project+config+label still isolates this project/config's fork
    * without killing other subprojects' jobs.
    */
-  private def stopReloadJobsForScope(service: BackgroundJobService, scope: Scope): Unit =
+  private def stopReloadJobsForScope(service: BackgroundJobService, scope: Scope, reason: StopReason): Unit =
     val label = runReload.key.label
     service.jobs
       .filter { h =>
         val s = h.spawningTask.scope
         h.spawningTask.key.label == label && s.project == scope.project && s.config == scope.config
       }
-      .foreach { h =>
-        service.stop(h)
-        service.waitForTry(h)
-        ()
-      }
+      .foreach(stopJob(service, _, reason))
 
   /** Drop the restart fingerprint for the runReload of the given scope (project+config). */
   private def clearReloadStateForScope(scope: Scope): Unit =
@@ -458,9 +489,5 @@ object ReloadPlugin extends AutoPlugin:
   /** Stop every runReload job across the build (used on unload). */
   private def stopAllReloadJobs(service: BackgroundJobService): Unit =
     val label = runReload.key.label
-    service.jobs.filter(_.spawningTask.key.label == label).foreach { h =>
-      service.stop(h)
-      service.waitForTry(h)
-      ()
-    }
+    service.jobs.filter(_.spawningTask.key.label == label).foreach(stopJob(service, _, StopReason.Unload))
 end ReloadPlugin

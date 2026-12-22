@@ -1,0 +1,10 @@
+# A ~runReload watch is running (sbt calls watchBeforeCommand before each iteration).
+> simulateWatchStart
+> runReload
+
+# The fork exits by itself after 6 s with exit code 3. The plugin logs it and starts it again.
+> assertRestarted
+
+# Ending the watch stops the fork, logs why, and doesn't restart it.
+> simulateWatchCancel
+> assertStoppedByWatch

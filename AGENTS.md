@@ -434,6 +434,44 @@ Symptom: a task is invoked multiple times in the test script but only
 logs from the first call appear; later assertions fail with stale state
 (e.g., FileNotFoundException for a file written between calls).
 
+## Fork lifecycle (issue #37)
+
+### **GOTCHA: sbt kills `ForkRun.run` processes when any client's task is cancelled**
+
+`ForkRun.run` (via `Fork.blockForExitCode`) registers the process in sbt's
+`RunningProcesses`. sbt's task-engine cancel handler (`EvaluateTask`, both 2.0.x and
+2.1.x) calls `RunningProcesses.killAll()` when **any** client's running task is
+cancelled: sbtn Ctrl-C, or the `sbt/cancelRequest` that sbta sends for a cancelled MCP
+call. That killed a `~runReload` fork serving for another client: no output, no exit
+code, and the watch kept monitoring. Reproduced on sbt 2.0.10 + 0.0.8 and on 2.1.3 by
+sending `sbt/cancelRequest` for a sleeping task from a second client.
+
+So `runReload` starts the app with `ForkRun.fork` (not registered) and supervises the
+process itself (`ForkSupervisor`), with a JVM shutdown hook per fork in place of the
+cleanup `RunningProcesses` gave on server exit. Don't go back to `ForkRun.run`:
+`server/other-client-cancel` calls `RunningProcesses.killAll()` (from a `package sbt`
+file in its `project/`, since it's `private[sbt]`) and fails if the fork dies.
+
+- **Stops are logged by the job, with a reason.** The stopping side records a
+  `StopReason` in `stopReasons` (keyed by the job's `spawningTask`) and interrupts the
+  job; the job destroys the process, waits up to 30 s for it to exit, and logs the
+  reason and exit code. The wait is what keeps a replacement fork from failing to bind
+  the old fork's port (`server/restart-port`; on `main` the old fork was still alive
+  when `reloadRestart` returned).
+- **"During a watch"** is `watchingScopes` (project + config): `runReload /
+  watchBeforeCommand` adds the scope before every watch iteration, including the first,
+  and `watchOnTermination` removes it *before* stopping, so a fork that exits while the
+  watch ends isn't restarted. Scripted tests can't drive `~`, so `server/self-exit` and
+  `server/crash-loop` invoke the real `watchBeforeCommand` function, like
+  `server/cancel` does for `watchOnTermination`.
+- **Restart rule:** a self-exit during a watch restarts the app in the same job (same
+  classpath and arguments, appending to the capture file), unless it exited less than
+  `ForkLifecycle.MinUptimeForRestart` (5 s) after starting. Then the job ends, and the
+  next `runReload` (the next source change) finds no running fork and starts one.
+- On sbt 2.1.x, another client's `reload` ends the watch itself (sbt prints "Watch for
+  ... stopped because the build is being reloaded"). On 2.0.x the watch kept running
+  after `onUnload` stopped the fork, and then stopped receiving file events.
+
 ## Agent tooling
 
 - Follow the `zen-of-projects` Skill (extract with `./sbta extractSkillsJars` into the gitignored `.kiro/skills/`); this file records only project-specific facts and exceptions.

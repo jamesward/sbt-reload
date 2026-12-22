@@ -71,8 +71,10 @@ Behavior:
 - Editing any source triggers a recompile. On a successful compile, the running
   fork is terminated and a fresh fork is started. On compile failure, the
   running fork keeps running (SPEC Q6).
-- Pressing **Enter** exits sbt's watch loop. The bg job keeps running (sbt 2.x
-  default) until sbt itself shuts down or the user runs `bgStop <id>`.
+- Pressing **Enter** exits sbt's watch loop, and `runReload / watchOnTermination`
+  stops that scope's fork.
+- If the fork exits by itself during the watch, the plugin logs its exit code and
+  starts it again, unless it exited within 5 seconds of starting (§5.6).
 - Pressing **Ctrl-C** while in watch mode cancels the active task. Our task
   cancellation handler tears down any `runReload`-spawned background jobs.
 - On sbt `reload` or `exit`, all `runReload`-spawned jobs are stopped via an
@@ -283,6 +285,13 @@ Two complementary cleanups:
    forks alive, we'll add a `Watch`-level `onTermination` hook (sbt 2.x doesn't
    have one yet but it's possible to attach via `state.attribute`).
 
+### 5.4.1 As implemented
+
+The hooks above are what shipped, with one change: `runReload / watchOnTermination`
+stops the exiting watch's fork (matched by project + config), so pressing Enter or a
+client disconnect stops the app. `onUnload` stops every `runReload` fork. Each stop
+records a reason (§5.6).
+
 ### 5.5 Why we don't reuse `bgRun` directly
 
 Tempting, but `bgRun` is an `InputKey`. You can't compose
@@ -291,6 +300,42 @@ plumbing, and we'd inherit `bgRun`'s CLI args parser even though SPEC Q4 says
 we don't accept CLI args. Copying `RunUtil.bgRunTask`'s body — about 25 lines —
 is straightforward and gives us full control over ordering (compile → stop →
 start) and the `runReloadArgs` setting hookup.
+
+### 5.6 Fork lifecycle (issue #37)
+
+The job body starts the app with `ForkRun.fork` and supervises the returned process
+(`ForkSupervisor`), instead of blocking in `ForkRun.run`:
+
+- **Not killed by other clients' cancels.** `ForkRun.run` registers the process in
+  sbt's `RunningProcesses`, and sbt's task-engine cancel handler calls
+  `RunningProcesses.killAll()` whenever *any* client's running task is cancelled
+  (sbtn Ctrl-C, or the `sbt/cancelRequest` sbta sends for a cancelled MCP call). That
+  killed a `~runReload` fork serving for another client, with no output, while the
+  watch kept monitoring: the cause of #37. `ForkRun.fork` doesn't register the
+  process, so a JVM shutdown hook per fork destroys it if the sbt server exits.
+- **Every stop is logged with its reason.** The stopping code (`stopReloadJobsFor`,
+  `watchOnTermination`, `onUnload`) records a `StopReason` for the job's
+  `spawningTask`, then interrupts the job. The job destroys the process, waits for it
+  to exit (up to 30 s), and logs `runReload: stopped <main> (<reason>; exit code N)`.
+  Waiting for the exit means a replacement fork no longer fails to bind the old
+  fork's port.
+- **A self-exit is logged with its exit code.** When the process exits without a
+  stop, the job logs `runReload: <main> exited by itself with exit code N after T s`.
+- **During a watch, a self-exit restarts the app** in the same job, with the same
+  classpath and arguments, appending to the same capture file. "During a watch"
+  means the scope (project + config) is in `watchingScopes`, which
+  `runReload / watchBeforeCommand` adds to before each watch iteration and
+  `watchOnTermination` removes from. Pause doesn't affect this: the restarted fork
+  runs the same inputs as the one that exited.
+- **Crash-loop guard.** A fork that exits less than 5 seconds after it started
+  (`ForkLifecycle.MinUptimeForRestart`) isn't restarted; the job ends and logs that the
+  app starts again on the next source change (the next `runReload` finds no running
+  fork and starts one). Outside a watch, a self-exit is only logged.
+
+The rules and log lines are pure (`ForkLifecycle`) and the loop takes its process,
+clock and watch state as parameters, so `ForkSupervisorSuite` tests them with fake
+processes. Scripted tests cover the sbt wiring: `server/self-exit`,
+`server/crash-loop`, `server/other-client-cancel` and `server/restart-port`.
 
 ## 6. Public API
 
@@ -438,8 +483,13 @@ user edits Foo.scala
 
 user presses Enter
   └─ sbt exits watch loop
-     └─ fork#2 is still running (sbt 2.x default behavior)
-     └─ user can run `bgStop 2` or exit sbt
+     └─ watchOnTermination stops fork#2 and logs
+        "runReload: stopped <main> (watchOnTermination, ...; exit code 143)"
+
+if fork#2 exits by itself while the watch runs
+  └─ the job logs its exit code
+     ├─ up for 5 s or more: starts it again in the same job (§5.6)
+     └─ under 5 s: doesn't; the next source change starts it
 
 user types: exit
   └─ onUnload fires → stops every runReload-spawned job
