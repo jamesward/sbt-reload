@@ -1,0 +1,10 @@
+> runReload
+> waitForStart
+> recordPid
+$ delete target/pid.txt
+
+# Replacing the fork waits for the old one to exit, so the new one can bind the same port.
+> reloadRestart
+> assertBaselineDead
+> waitForStart
+> assertPidChanged

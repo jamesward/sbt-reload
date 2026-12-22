@@ -1,0 +1,8 @@
+# Client A's fork is serving.
+> runReload
+> waitForStart
+
+# Another client's task is cancelled. sbt kills the processes it forked for tasks, but
+# the runReload fork isn't one of them.
+> cancelAnotherClientsTask
+> assertStillServing

@@ -1,0 +1,8 @@
+# During a watch, a fork that fails at startup is logged and isn't restarted automatically.
+> simulateWatchStart
+> runReload
+> assertOneStart
+
+# The next watch iteration (a source change) starts it again.
+> runReload
+> assertTwoStarts

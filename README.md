@@ -34,6 +34,28 @@ This will:
 3. On change: stop the running app, recompile, restart
 4. Press Enter to exit watch mode (stops the app)
 
+If the app exits by itself while the watch is running (it crashed, or something
+outside sbt killed it), `runReload` logs its exit code and starts it again:
+
+```
+[warn] runReload: AppTest exited by itself with exit code 137 after 42.1 s
+[info] runReload: starting AppTest again, because it exited by itself during the watch
+```
+
+If it exits less than 5 seconds after starting (for example, it fails at startup),
+it isn't restarted automatically, so a broken app doesn't restart in a loop. It
+starts again on the next source change:
+
+```
+[warn] runReload: AppTest exited by itself with exit code 1 after 0.4 s
+[warn] runReload: not restarting AppTest automatically, because it exited 0.4 s after starting (under 5.0 s); it starts again on the next source change
+```
+
+Every stop is logged with the hook that stopped the app and its exit code, for example
+`runReload: stopped AppTest (watchOnTermination, the watch ended (CancelWatch); exit code 143)`.
+The other reasons are `stopReloadJobsFor, its inputs changed`, `stopReloadJobsFor, reloadRestart`
+and `onUnload, the build is reloading or sbt is exiting`.
+
 ### Forced restart
 
 `runReload` normally keeps a healthy fork when its classpath, main class, and
@@ -114,8 +136,8 @@ per-config file so a *different* client can view it read-only:
 `reloadOutput` prints whatever the running app has emitted since the last call
 and returns immediately (it does not stream/block, so it never starves the
 shared server's command loop). An agent can poll it after triggering a rebuild
-to see what the app printed. The capture file is truncated on each restart, and
-`reloadOutput` resets accordingly — so the first output of a freshly restarted
+to see what the app printed. The capture file is truncated each time `runReload`
+starts the app, and `reloadOutput` resets accordingly — so the first output of a freshly restarted
 fork is shown in full, even if it is longer than what the previous fork emitted.
 
 `reloadOutput` is **project-aware**, keyed off the live background-job service
@@ -208,7 +230,13 @@ run / envVars := Map("DATABASE_URL" -> "jdbc:postgresql://localhost/dev")
 
 - Uses sbt's `BackgroundJobService` to manage the forked process lifecycle
 - Stops prior `runReload` jobs before starting a new one (single-instance per
-  project/config by default)
+  project/config by default). A stop waits for the old app to exit (up to 30 s),
+  so the new one can bind the same port
+- Starts the app with `ForkRun.fork` and watches the process itself, so it can log
+  the exit code when the app exits by itself and start it again during a watch.
+  Unlike `run`, the app isn't one of the processes sbt kills when any client's task
+  is cancelled (sbtn Ctrl-C, or a cancelled sbta MCP call), so another client
+  cancelling its own command doesn't stop your app
 - On compile failure, the running app keeps serving — no restart until the build succeeds
 - On watch exit (Enter or client disconnect), only the forked process for the
   exiting scope is terminated via `watchOnTermination`, matched by project +
@@ -222,6 +250,8 @@ run / envVars := Map("DATABASE_URL" -> "jdbc:postgresql://localhost/dev")
   logger. `reloadOutput` reads new bytes since its last call (line-aligned), and
   resets to the start of the file whenever `runReload` restarts the fork (which
   truncates the capture file), so it is a non-blocking poll rather than a stream.
+  An automatic restart after the app exited by itself appends to the same file,
+  so the exit and restart lines stay readable
 
 ## Requirements
 
